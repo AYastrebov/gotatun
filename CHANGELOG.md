@@ -30,6 +30,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   so such handshakes complete without a retry. amneziawg-go senders benefit too.
 - The `gotatun` executable enables `amnezia` by default.
 - See `docs/amnezia.md`.
+- Add `PresharedKey` wrapper type which does best-effort zeroization of the secret key on drop.
+  The type replaces the use of `[u8; 32]` for the PSK at the API boundary, and is a breaking change.
+  This is the first step in addressing note _[3.5 Sensitive data not protected in memory]_ from the
+  2026 audit of GotaTun by Assured.
 
 ### Changed
 - Zero-valued AmneziaWG options passed through the Rust API (an all-zero
@@ -54,8 +58,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   their own ranges change.
 - A Phobos-forced initiation after a rebind no longer replaces that timer tick's normal
   processing (keepalives, expiry, retransmits); it is sent only when the tick produced nothing.
+- A Phobos client no longer sends a second initiation right behind one that has not reached the
+  socket yet. A responder that keeps one unconfirmed session dropped the first, and data sent on it.
 - Fix the mock UDP channel's IPv6 flow label overflowing 20 bits in tests.
+- Release the device and peer locks before writing received packets to the TUN device or the
+  UDP socket. A backpressured TUN device no longer stalls timers, outgoing traffic, and the
+  configuration API.
+- Keep sending persistent keepalives after a handshake expires. A peer with persistent keepalive
+  now initiates a new handshake one keepalive interval after expiry instead of going silent until
+  outgoing traffic arrives, matching the Linux kernel and wireguard-go.
+- Only let a responder session take over the session timers once the initiator confirms it. A
+  lost handshake response no longer stops the initiator of the current session from rekeying.
+- Keep our pending handshake initiation, and its retransmissions, when answering a simultaneous
+  initiation from the peer.
+- Order sessions by creation, so late packets on an older session no longer switch sending back
+  to that session.
+- Do not stop the device when sending a cookie reply fails.
 
+[3.5 Sensitive data not protected in memory]: audits/2026-02-17-Assured.md#35-sensitive-data-not-protected-in-memory-note
 
 ## [0.10.3] - 2026-11-09
 ### Fixed

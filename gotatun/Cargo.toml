@@ -69,6 +69,7 @@ x25519-dalek = {
   ]
 }
 zerocopy = { workspace = true, features = ["derive", "std"] }
+zeroize = { workspace = true }
 
 [dev-dependencies]
 # SHA-256 for the Phobos conformance vectors; already in the dependency graph.

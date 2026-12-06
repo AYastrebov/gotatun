@@ -90,7 +90,7 @@ fn deliver(cfg: &Arc<AmneziaConfig>, to: &mut Tunn, datagram: Packet) -> TunnRes
                 to.sessions
                     .iter()
                     .flatten()
-                    .any(|s| s.receiving_index.value() == idx)
+                    .any(|s| s.session.receiving_index.value() == idx)
             },
             |_, msg| to.rate_limiter.mac1_matches(msg),
         )

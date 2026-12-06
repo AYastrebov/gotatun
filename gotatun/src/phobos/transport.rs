@@ -111,6 +111,15 @@ impl PhobosHandle {
         self.0.needs_initiation.swap(false, Ordering::AcqRel)
     }
 
+    /// Put back a request taken with [`take_initiation_request`](Self::take_initiation_request),
+    /// unless an initiation has reached the socket on the current address since.
+    pub(crate) fn defer_initiation(&self) {
+        let generation = self.0.generation.load(Ordering::Acquire);
+        if self.0.attempted.load(Ordering::Acquire) < generation {
+            self.0.request_initiation();
+        }
+    }
+
     /// Report that the local address or path changed without a new
     /// [`bind`](UdpTransportFactory::bind): a route change, a NAT rebinding,
     /// or an embedder switching the socket's path underneath the factory.

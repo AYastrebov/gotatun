@@ -12,12 +12,14 @@
 
 #[cfg(feature = "amnezia")]
 use crate::amnezia::tunn_state::WireTypes;
+use crate::noise::PresharedKey;
 use crate::noise::errors::WireGuardError;
 use crate::noise::index_table::{Index, IndexTable};
 use crate::noise::session::Session;
 use crate::packet::{Packet, WgCookieReply, WgHandshakeBase, WgHandshakeInit, WgHandshakeResp};
 #[cfg(not(feature = "mock_instant"))]
 use crate::sleepyinstant::Instant;
+use aead::consts::{U16, U24};
 use aead::{Aead, Payload};
 use blake2::digest::{FixedOutput, KeyInit};
 use blake2::{Blake2s256, Blake2sMac, Digest};
@@ -36,6 +38,8 @@ pub(crate) const LABEL_MAC1: &[u8; 8] = b"mac1----";
 pub(crate) const LABEL_COOKIE: &[u8; 8] = b"cookie--";
 const KEY_LEN: usize = 32;
 const TIMESTAMP_LEN: usize = 12;
+/// WireGuard represents an absent optional PSK by mixing 32 zero bytes.
+const ZERO_PRESHARED_KEY: [u8; KEY_LEN] = [0u8; KEY_LEN];
 
 // initiator.chaining_key = HASH(CONSTRUCTION)
 const INITIAL_CHAIN_KEY: [u8; KEY_LEN] = [
@@ -80,21 +84,21 @@ pub(crate) fn b2s_hmac2(key: &[u8], data1: &[u8], data2: &[u8]) -> [u8; 32] {
 
 #[inline]
 pub(crate) fn b2s_keyed_mac_16(key: &[u8], data1: &[u8]) -> [u8; 16] {
-    let mut hmac = Blake2sMac::new_from_slice(key).unwrap();
+    let mut hmac = Blake2sMac::<U16>::new_from_slice(key).unwrap();
     blake2::digest::Update::update(&mut hmac, data1);
     hmac.finalize_fixed().into()
 }
 
 #[inline]
 pub(crate) fn b2s_keyed_mac_16_2(key: &[u8], data1: &[u8], data2: &[u8]) -> [u8; 16] {
-    let mut hmac = Blake2sMac::new_from_slice(key).unwrap();
+    let mut hmac = Blake2sMac::<U16>::new_from_slice(key).unwrap();
     blake2::digest::Update::update(&mut hmac, data1);
     blake2::digest::Update::update(&mut hmac, data2);
     hmac.finalize_fixed().into()
 }
 
 pub(crate) fn b2s_mac_24(key: &[u8], data1: &[u8]) -> [u8; 24] {
-    let mut hmac = Blake2sMac::new_from_slice(key).unwrap();
+    let mut hmac = Blake2sMac::<U24>::new_from_slice(key).unwrap();
     blake2::digest::Update::update(&mut hmac, data1);
     hmac.finalize_fixed().into()
 }
@@ -255,7 +259,7 @@ struct NoiseParams {
     /// A pre-computation of HASH("mac1----", `peer_static_public`) for this peer
     sending_mac1_key: [u8; KEY_LEN],
     /// An optional preshared key
-    preshared_key: Option<[u8; KEY_LEN]>,
+    preshared_key: Option<PresharedKey>,
 }
 
 impl std::fmt::Debug for NoiseParams {
@@ -297,13 +301,6 @@ enum HandshakeState {
     None,
     /// We initiated the handshake
     InitSent(HandshakeInitSentState),
-    /// Handshake initiated by peer
-    InitReceived {
-        hash: [u8; KEY_LEN],
-        chaining_key: [u8; KEY_LEN],
-        peer_ephemeral_public: x25519::PublicKey,
-        peer_index: u32,
-    },
     /// Handshake was established too long ago (implies no handshake is in progress)
     Expired,
 }
@@ -409,7 +406,7 @@ impl NoiseParams {
         static_private: x25519::StaticSecret,
         static_public: x25519::PublicKey,
         peer_static_public: x25519::PublicKey,
-        preshared_key: Option<[u8; 32]>,
+        preshared_key: Option<PresharedKey>,
     ) -> NoiseParams {
         let static_shared = static_private.diffie_hellman(&peer_static_public);
 
@@ -441,8 +438,19 @@ impl NoiseParams {
         self.static_shared = self.static_private.diffie_hellman(&self.peer_static_public);
     }
 
-    fn set_preshared_key(&mut self, preshared_key: Option<[u8; 32]>) {
+    fn set_preshared_key(&mut self, preshared_key: Option<PresharedKey>) {
         self.preshared_key = preshared_key;
+    }
+
+    fn preshared_key(&self) -> Option<&PresharedKey> {
+        self.preshared_key.as_ref()
+    }
+
+    fn preshared_key_bytes(&self) -> &[u8; KEY_LEN] {
+        self.preshared_key
+            .as_ref()
+            .map(PresharedKey::as_bytes)
+            .unwrap_or(&ZERO_PRESHARED_KEY)
     }
 }
 
@@ -452,7 +460,7 @@ impl Handshake {
         static_public: x25519::PublicKey,
         peer_static_public: x25519::PublicKey,
         index_table: IndexTable,
-        preshared_key: Option<[u8; 32]>,
+        preshared_key: Option<PresharedKey>,
     ) -> Handshake {
         let params = NoiseParams::new(
             static_private,
@@ -491,6 +499,36 @@ impl Handshake {
         self.state = HandshakeState::Expired;
     }
 
+    /// Stops retransmitting our in-flight initiation, if any.
+    ///
+    /// A pending initiation moves to `previous` so a delayed response still completes it; if no
+    /// initiation is in flight, any older retained `previous` initiation is invalidated because a
+    /// newer key exchange has superseded it.
+    pub(crate) fn stop_retransmit(&mut self) {
+        self.previous = if matches!(self.state, HandshakeState::InitSent(_)) {
+            std::mem::replace(&mut self.state, HandshakeState::None)
+        } else {
+            HandshakeState::None
+        };
+    }
+
+    /// Abandons a timed-out handshake attempt without expiring active sessions.
+    pub(crate) fn abandon_initiation(&mut self) {
+        if matches!(self.state, HandshakeState::InitSent(_)) {
+            self.state = HandshakeState::None;
+        }
+        self.previous = HandshakeState::None;
+    }
+
+    /// Clears a retained previous initiation once it has outlived `REKEY_ATTEMPT_TIME`.
+    pub(crate) fn expire_previous(&mut self) {
+        if let HandshakeState::InitSent(ref state) = self.previous
+            && state.time_sent.elapsed() >= super::timers::REKEY_ATTEMPT_TIME
+        {
+            self.previous = HandshakeState::None;
+        }
+    }
+
     /// Reset the handshake to its initial state, so a fresh handshake can be initiated.
     pub(crate) fn reset(&mut self) {
         self.previous = HandshakeState::None;
@@ -520,16 +558,17 @@ impl Handshake {
         self.previous = HandshakeState::None;
     }
 
-    /// Store the preshared key used by future handshakes.
+    /// Set or clear the preshared key used by future handshakes.
     ///
-    /// Any in-flight handshake and established sessions are deliberately left untouched.
-    pub(crate) fn set_preshared_key(&mut self, preshared_key: Option<[u8; 32]>) {
+    /// This update does not invalidate already-established transport sessions, but future
+    /// handshakes will fail unless the remote peer is updated with the same preshared key.
+    pub(crate) fn set_preshared_key(&mut self, preshared_key: Option<PresharedKey>) {
         self.params.set_preshared_key(preshared_key);
     }
 
-    /// Get the preshared key
-    pub(crate) fn preshared_key(&self) -> Option<[u8; 32]> {
-        self.params.preshared_key
+    /// Get the configured preshared key.
+    pub(crate) fn preshared_key(&self) -> Option<&PresharedKey> {
+        self.params.preshared_key()
     }
 
     pub(super) fn receive_handshake_initialization(
@@ -603,23 +642,27 @@ impl Handshake {
         // initiator.hash = HASH(initiator.hash || msg.encrypted_timestamp)
         hash = b2s_hash(&hash, packet.timestamp.as_bytes());
 
-        self.previous = std::mem::replace(
-            &mut self.state,
-            HandshakeState::InitReceived {
-                chaining_key,
-                hash,
-                peer_ephemeral_public,
-                peer_index: peer_index.get(),
-            },
-        );
+        // A valid initiation ends the expired state. Our own in-flight initiation is kept, so
+        // during simultaneous initiation it keeps retransmitting and still accepts its response.
+        if self.is_expired() {
+            self.state = HandshakeState::None;
+        }
 
-        Ok(self.format_handshake_response(packet.into_bytes()))
+        Ok(self.format_handshake_response(
+            packet.into_bytes(),
+            chaining_key,
+            hash,
+            peer_ephemeral_public,
+            peer_index.get(),
+        ))
     }
 
     pub(super) fn receive_handshake_response(
         &mut self,
         packet: &WgHandshakeResp,
     ) -> Result<Session, WireGuardError> {
+        self.expire_previous();
+
         // Check if there is a handshake awaiting a response and take the correct one
         let expected =
             |s: &HandshakeInitSentState| s.local_index.value() == packet.receiver_idx.get();
@@ -657,10 +700,7 @@ impl Handshake {
         // responder.chaining_key = HMAC(temp, 0x1)
         chaining_key = b2s_hmac(&temp, &[0x01]);
         // temp = HMAC(responder.chaining_key, preshared_key)
-        let temp = b2s_hmac(
-            &chaining_key,
-            &self.params.preshared_key.unwrap_or([0u8; 32])[..],
-        );
+        let temp = b2s_hmac(&chaining_key, self.params.preshared_key_bytes());
         // responder.chaining_key = HMAC(temp, 0x1)
         chaining_key = b2s_hmac(&temp, &[0x01]);
         // temp2 = HMAC(temp, responder.chaining_key || 0x2)
@@ -693,6 +733,7 @@ impl Handshake {
         // Remove handshake state at the very end so it's kept in case of an error
         let is_current = matches!(&self.state, HandshakeState::InitSent(state) if expected(state));
         let state = if is_current {
+            self.previous = HandshakeState::None;
             let HandshakeState::InitSent(state) =
                 std::mem::replace(&mut self.state, HandshakeState::None)
             else {
@@ -852,20 +893,11 @@ impl Handshake {
     fn format_handshake_response(
         &mut self,
         buf: crate::packet::Packet,
+        mut chaining_key: [u8; KEY_LEN],
+        mut hash: [u8; KEY_LEN],
+        peer_ephemeral_public: x25519::PublicKey,
+        peer_index: u32,
     ) -> (crate::packet::Packet<WgHandshakeResp>, Session) {
-        let state = std::mem::replace(&mut self.state, HandshakeState::None);
-        let (mut chaining_key, mut hash, peer_ephemeral_public, peer_index) = match state {
-            HandshakeState::InitReceived {
-                chaining_key,
-                hash,
-                peer_ephemeral_public,
-                peer_index,
-            } => (chaining_key, hash, peer_ephemeral_public, peer_index),
-            _ => {
-                panic!("Unexpected attempt to call send_handshake_response");
-            }
-        };
-
         // responder.ephemeral_private = DH_GENERATE()
         let ephemeral_private = x25519::ReusableSecret::random_from_rng(rand_core::OsRng);
         let local_index = self.index_table.new_index();
@@ -901,10 +933,7 @@ impl Handshake {
         // responder.chaining_key = HMAC(temp, 0x1)
         chaining_key = b2s_hmac(&temp, &[0x01]);
         // temp = HMAC(responder.chaining_key, preshared_key)
-        let temp = b2s_hmac(
-            &chaining_key,
-            &self.params.preshared_key.unwrap_or([0u8; 32])[..],
-        );
+        let temp = b2s_hmac(&chaining_key, self.params.preshared_key_bytes());
         // responder.chaining_key = HMAC(temp, 0x1)
         chaining_key = b2s_hmac(&temp, &[0x01]);
         // temp2 = HMAC(temp, responder.chaining_key || 0x2)

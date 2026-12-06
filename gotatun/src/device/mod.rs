@@ -32,7 +32,7 @@ use builder::Nul;
 use futures::TryFutureExt;
 use std::collections::HashMap;
 use std::io::{self};
-use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
+use std::net::{IpAddr, SocketAddr};
 use std::ops::BitOrAssign;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -65,6 +65,11 @@ const HANDSHAKE_RATE_LIMIT: u64 = 100;
 
 /// Maximum number of packet buffers that each channel may contain
 const MAX_PACKET_BUFS: usize = 4000;
+
+/// How fresh a pending initiation must be for a Phobos transport's request to wait for it. Under
+/// the timer loop's period, so a request is put off by one tick.
+#[cfg(feature = "phobos")]
+const PHOBOS_INITIATION_GRACE: Duration = Duration::from_millis(200);
 
 /// Error of [`Device`]-related operations.
 #[derive(Debug, thiserror::Error)]
@@ -383,8 +388,8 @@ impl<T: DeviceTransports> Device<T> {
     /// rekeying.
     ///
     /// Returns immediately if such a session exists. Otherwise, a handshake initiation is sent
-    /// unless one is already in progress, and this waits until a handshake initiated by us
-    /// completes. Note that this function never times out.
+    /// unless one is already in progress, and this waits until an authenticated handshake completes
+    /// in either direction. Note that this function never times out.
     ///
     /// Returns [`Error::PeerNotFound`] if the peer does not exist or is removed while waiting.
     pub async fn force_handshake(&self, public_key: &x25519::PublicKey) -> Result<(), Error> {
@@ -703,8 +708,20 @@ impl<T: DeviceTransports> DeviceState<T> {
                     // expiry due): force the initiation the rebound socket
                     // needs. A packet the timers did produce goes out as is;
                     // an initiation among them opens the gate by itself.
+                    //
+                    // One formatted moments ago may still be queued in front of the
+                    // socket. A second would make a responder that keeps one
+                    // unconfirmed session (Linux, for one) drop the first, and the data
+                    // sent on it, so look again on the next tick instead.
                     Ok(None) if phobos_initiate => {
-                        Ok(p.tunnel.format_handshake_initiation(true).map(WgKind::from))
+                        if p.tunnel.initiated_within(PHOBOS_INITIATION_GRACE) {
+                            if let Some(phobos) = &device.phobos {
+                                phobos.defer_initiation();
+                            }
+                            Ok(None)
+                        } else {
+                            Ok(p.tunnel.format_handshake_initiation(true).map(WgKind::from))
+                        }
                     }
                     other => other,
                 };
@@ -742,6 +759,27 @@ impl<T: DeviceTransports> DeviceState<T> {
 
             drop(device);
             tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+
+    async fn send_to_all(
+        udp_tx: &impl UdpSend,
+        #[cfg(feature = "amnezia")] obfuscation: (Option<Arc<amnezia::DeviceAmnezia>>, usize),
+        packets: Vec<WgKind>,
+        addr: SocketAddr,
+    ) {
+        for packet in packets {
+            #[cfg(feature = "amnezia")]
+            let sent = {
+                let (state, window) = &obfuscation;
+                amnezia::send_wg(udp_tx, amnezia::obfs(state), *window, packet, addr).await
+            };
+            #[cfg(not(feature = "amnezia"))]
+            let sent = udp_tx.send_to(packet.into(), addr).await;
+            if let Err(_err) = sent {
+                tracing::trace!("udp.send_to failed");
+                break;
+            }
         }
     }
 
@@ -784,20 +822,19 @@ impl<T: DeviceTransports> DeviceState<T> {
                 Err(TunnResult::WriteToNetwork(WgKind::CookieReply(cookie))) => {
                     // Note: Cookies should not affect counters.
                     #[cfg(feature = "amnezia")]
-                    amnezia::send_wg(
+                    let sent = amnezia::send_wg(
                         &udp_tx,
                         amnezia::obfs(&rate_limiter.amnezia()),
                         crate::amnezia::tunn_state::INITIAL_UDP_WINDOW,
                         cookie.into(),
                         addr,
                     )
-                    .await
-                    .map_err(Error::IoError)?;
+                    .await;
                     #[cfg(not(feature = "amnezia"))]
-                    udp_tx
-                        .send_to(cookie.into(), addr)
-                        .await
-                        .map_err(Error::IoError)?;
+                    let sent = udp_tx.send_to(cookie.into(), addr).await;
+                    if let Err(err) = sent {
+                        tracing::trace!("Failed to send cookie reply: {err}");
+                    }
                     continue;
                 }
                 Err(_) => continue,
@@ -851,8 +888,7 @@ impl<T: DeviceTransports> DeviceState<T> {
                     Self::register_handshake_idx(&device_guard.peers_by_idx, &packet, &peer_arc);
 
                     #[cfg(feature = "amnezia")]
-                    let (amnezia_state, window) =
-                        (device_guard.amnezia_current(), amnezia::udp_window(tunnel));
+                    let obfuscation = (device_guard.amnezia_current(), amnezia::udp_window(tunnel));
 
                     // TODO: does this end up with the packets being out-of-order?
                     let packets =
@@ -864,59 +900,98 @@ impl<T: DeviceTransports> DeviceState<T> {
                         None => Some(p),
                     });
 
-                    #[cfg(feature = "amnezia")]
-                    for packet in packets {
-                        let obfs = amnezia::obfs(&amnezia_state);
-                        if let Err(_err) =
-                            amnezia::send_wg(&udp_tx, obfs, window, packet, addr).await
-                        {
-                            tracing::trace!("udp.send_to failed");
-                            break;
-                        }
-                    }
-                    #[cfg(not(feature = "amnezia"))]
-                    for packet in packets {
-                        if let Err(_err) = udp_tx.send_to(packet.into(), addr).await {
-                            tracing::trace!("udp.send_to failed");
-                            break;
-                        }
-                    }
-                }
-                #[cfg_attr(not(feature = "daita"), expect(unused_mut))]
-                TunnResult::WriteToTunnel(mut packet) => {
-                    #[cfg(feature = "daita")]
-                    if let Some(daita) = daita {
-                        match daita.on_data_recv(packet) {
-                            Some(new) => packet = new,
-                            None => continue,
-                        }
-                    }
+                    let packets: Vec<WgKind> = packets.collect();
 
-                    // keepalive
-                    if packet.is_empty() {
-                        continue;
-                    }
-                    let Ok(packet) = packet.try_into_ipvx() else {
+                    drop(peer); // release lock
+                    drop(device_guard);
+
+                    Self::send_to_all(
+                        &udp_tx,
+                        #[cfg(feature = "amnezia")]
+                        obfuscation,
+                        packets,
+                        addr,
+                    )
+                    .await;
+                }
+                TunnResult::WriteToTunnel(packet) => {
+                    // A confirming packet (including an empty keepalive) may promote a pending
+                    // responder session; drain any staged outbound packets before dropping locks.
+                    let queued: Vec<WgKind> = if tunnel.has_queued_packets() {
+                        let packets = tunnel.get_queued_packets(&mut tun_mtu);
+                        #[cfg(feature = "daita")]
+                        let packets = packets.filter_map(|p| match daita {
+                            Some(daita) => daita.on_tunnel_sent(p),
+                            None => Some(p),
+                        });
+                        let packets: Vec<WgKind> = packets.collect();
+                        for packet in &packets {
+                            Self::register_handshake_idx(
+                                &device_guard.peers_by_idx,
+                                packet,
+                                &peer_arc,
+                            );
+                        }
+                        packets
+                    } else {
+                        Vec::new()
+                    };
+
+                    // Read under the device lock, so the obfuscator matches the `Tunn` that
+                    // produced the packets. Skipped on the common path, which sends nothing.
+                    #[cfg(feature = "amnezia")]
+                    let obfuscation = if queued.is_empty() {
+                        (None, 0)
+                    } else {
+                        (device_guard.amnezia_current(), amnezia::udp_window(tunnel))
+                    };
+
+                    #[cfg(feature = "daita")]
+                    let packet = match daita {
+                        Some(daita) => daita.on_data_recv(packet),
+                        None => Some(packet),
+                    };
+                    #[cfg(not(feature = "daita"))]
+                    let packet = Some(packet);
+
+                    let tun_packet = packet
+                        .filter(|packet| !packet.is_empty())
+                        .and_then(|packet| packet.try_into_ipvx().ok())
+                        .map(|packet| {
+                            // Only accept the incoming packet if an outgoing packet to the source
+                            // IP address would be routed to the same peer. This is determined by
+                            // the most specific matching allowed IP range on the device.
+                            let (source, packet): (IpAddr, _) = packet.either(
+                                |ipv4| (ipv4.header.source().into(), ipv4.into()),
+                                |ipv6| (ipv6.header.source().into(), ipv6.into()),
+                            );
+                            let routed_to_this_peer = device_guard
+                                .peers_by_ip
+                                .find(source)
+                                .is_some_and(|owner| Arc::ptr_eq(owner, &peer_arc));
+                            (source, packet, routed_to_this_peer)
+                        });
+
+                    drop(peer); // release lock
+                    drop(device_guard);
+
+                    Self::send_to_all(
+                        &udp_tx,
+                        #[cfg(feature = "amnezia")]
+                        obfuscation,
+                        queued,
+                        addr,
+                    )
+                    .await;
+
+                    let Some((source, packet, routed_to_this_peer)) = tun_packet else {
                         continue;
                     };
 
-                    // Only accept the incoming packet if an outgoing packet to the source IP address
-                    // would be routed to the same peer. This is determined by the most specific
-                    // matching allowed IP range on the device.
-                    let (source, packet): (IpAddr, _) = packet.either(
-                        |ipv4| (ipv4.header.source().into(), ipv4.into()),
-                        |ipv6| (ipv6.header.source().into(), ipv6.into()),
-                    );
-                    let routed_to_this_peer = device_guard
-                        .peers_by_ip
-                        .find(source)
-                        .is_some_and(|owner| Arc::ptr_eq(owner, &peer_arc));
                     if !routed_to_this_peer {
                         if cfg!(debug_assertions) {
-                            let unspecified = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0).into();
                             tracing::warn!(
-                                "peer at {} is not allowed to send us packets from: {source}",
-                                peer.endpoint().addr.unwrap_or(unspecified)
+                                "peer at {addr} is not allowed to send us packets from: {source}"
                             );
                         }
                         continue;

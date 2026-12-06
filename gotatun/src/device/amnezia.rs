@@ -328,7 +328,7 @@ impl<T: DeviceTransports> DeviceState<T> {
                 let mut tunn = Tunn::new(
                     private_key.clone(),
                     *public_key,
-                    peer.tunnel.preshared_key(),
+                    peer.tunnel.preshared_key().cloned(),
                     peer.tunnel.persistent_keepalive(),
                     self.index_table.clone(),
                     Arc::clone(rate_limiter),
